@@ -29,4 +29,11 @@ echo "== 6. 重读失败的响应形态（4xx + 原因，旧配置继续生效�
 curl -sS -X POST "${BASE_URL}/admin/reload" | python3 -m json.tool || true
 
 echo
-echo "== 7. 交互式 OpenAPI 文档：${BASE_URL}/docs"
+echo "== 7. 批量取组：共享目标去重，按字节上限装箱 =="
+curl -sS -X POST "${BASE_URL}/groups/batch" \
+  -H 'Content-Type: application/json' \
+  -d '{"groups":["db-inspection","network-inspection"],"max_bytes":10000}' \
+  | python3 -m json.tool
+
+echo
+echo "== 8. 交互式 OpenAPI 文档：${BASE_URL}/docs"

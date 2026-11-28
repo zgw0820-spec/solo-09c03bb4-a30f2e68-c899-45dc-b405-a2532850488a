@@ -39,9 +39,99 @@
 | `GET /version` | 现行版本号、组/目标数量、内容哈希；无生效配置时 503 |
 | `GET /groups` | 全部巡检组名称 |
 | `GET /groups/{name}` | 按组返回**现行版本号**及各目标的地址、超时 |
+| `POST /groups/batch` | 按序批量取多组任务：共享目标去重、按字节上限装箱、游标续取（见下） |
 | `POST /admin/reload` | 重读投射卷并原子生效；失败返回 422（配置/挂载问题）或 409（旧版竞争），响应体含中文原因 |
 
 交互式文档：服务启动后访问 `/docs`。
+
+## 批量取组 `POST /groups/batch`
+
+备份巡检调度器一次要准备多组任务，逐组查询会重复传输同一目标的地址和
+超时。批量接口让调用方**按顺序提交组名单和每批成功响应的字节上限**，
+服务端从一份生效快照取数，依次装入尽可能多的**完整组**。
+
+### 请求
+
+首批（建会话）：
+
+```json
+{
+  "groups": ["db-inspection", "network-inspection", "cache-inspection"],
+  "max_bytes": 400
+}
+```
+
+续取（只带游标，沿用首批组名单）：
+
+```json
+{ "cursor": "上一批响应里的 next_cursor", "max_bytes": 10000 }
+```
+
+* `groups` 与 `cursor` 互斥：首批给 `groups`，续取只给 `cursor`；
+  `max_bytes` 每批都要给，且为正整数。
+* 字节按**实际发送的 UTF-8 JSON 正文**计算（紧凑分隔符、不转义非 ASCII）。
+
+### 响应
+
+```json
+{
+  "version": "..2026-11-27T00_00_14.300219000-Z",
+  "groups": [
+    {"group": "db-inspection", "target_ids": ["mysql-primary", "mysql-replica"]}
+  ],
+  "targets": {
+    "mysql-primary": {"id": "mysql-primary", "address": "10.0.1.10:3306", "timeout_seconds": 3.0},
+    "mysql-replica": {"id": "mysql-replica", "address": "10.0.1.11:3306", "timeout_seconds": 3.0}
+  },
+  "payload_bytes": 319,
+  "body_bytes": 422,
+  "next_cursor": "4a4194787c070a4fb57a8e46abffa2fe76b2",
+  "done": false
+}
+```
+
+* **保留逐组查询的响应格式**：`targets` 里每个目标仍是
+  `{id, address, timeout_seconds}`；组内只给 `target_ids` 且**保留组内
+  目标 ID 顺序**。
+* **共享目标按 ID 只输出一份**地址/超时（顶层 `targets` 去重，按首次
+  出现顺序排列），多组引用同一目标不再重复传输。
+* `payload_bytes`：数据部分（version/groups/targets）的 UTF-8 字节数，
+  装箱按它判定；`body_bytes`：整份响应正文的实际字节数（含信封字段），
+  与线上响应 `Content-Length` 一致。
+* 每批返回 `version`（取自当批快照）。还有剩余组时 `done=false` 并给
+  `next_cursor`；取完后 `done=true`、`next_cursor=null`，会话随即销毁。
+
+### 装箱与续取语义
+
+1. **依次装完整组**：从首批名单的下一个待取组开始，能装几组装几组，
+   绝不输出半组；装不下的组留给下一批。
+2. **连第一组都装不下**：返回 `413 batch_oversize`，报出组名、该组所需
+   字节数与当前上限，并附 `retry_cursor`；**调高 `max_bytes` 后用同一
+   游标即可从原处续取**（会话起点不推进）。
+3. **换卷冲突**：续取时若现行配置的**版本号或内容哈希**与首批快照不同，
+   返回 `409 snapshot_changed`，提示丢弃游标从头取，避免混用两版数据。
+4. **重读失败仍可续取**：坏投射导致 `/admin/reload` 失败时现行快照不变，
+   版本号与哈希都没变，旧游标继续有效。
+5. 未知/过期游标返回 `410 cursor_expired`（会话默认 TTL 1 小时）；
+   首批名单里有不存在的组返回 `404 group_not_found`。
+
+### 调用示例
+
+```bash
+# 首批：小上限分页
+curl -s -X POST localhost:8000/groups/batch \
+  -H 'Content-Type: application/json' \
+  -d '{"groups":["db-inspection","network-inspection"],"max_bytes":400}'
+
+# 续取（把 <cursor> 换成上一批的 next_cursor）
+curl -s -X POST localhost:8000/groups/batch \
+  -H 'Content-Type: application/json' \
+  -d '{"cursor":"<cursor>","max_bytes":10000}'
+
+# 一键演练：共享目标去重、超限重试、分页续取、换卷冲突、重读失败续取
+./scripts/batch-demo.sh
+```
+
 
 ## 用 Docker Compose 启动（单实例）
 
@@ -55,7 +145,15 @@ docker compose logs -f inspection-config
 
 # 3) 调用示例
 ./scripts/api-examples.sh
+
+# 4) 批量取组演练（共享目标去重 / 超限重试 / 换卷冲突）
+./scripts/batch-demo.sh
 ```
+
+> 容器内通过只读挂载 `./volumes/config` 读取模拟投射卷；批量接口是纯
+> 应用层能力，无需额外端口或卷，compose 配置沿用上面的单服务定义即可。
+> 若 `batch-demo.sh` 要打到容器，设置 `BASE_URL=http://localhost:8000`
+> 并先用 `scripts/kube_sim.py` 在 `./volumes/config` 发布投射。
 
 ## 模拟 `..data` 链接切换（无需 Docker，可直接对本机进程演练）
 
@@ -113,13 +211,18 @@ curl -s -X POST localhost:8000/admin/reload | python3 -m json.tool
 
 ```bash
 pip install -r requirements.txt httpx pytest
-python -m pytest          # 18 个用例：原子性、引用完整性、混用拒绝、并发版本保护、API 状态码
+python -m pytest          # 40 个用例：原子重读、引用完整性、混用拒绝、并发版本保护、
+                          # 批量装箱/去重/字节计量/超限重试/游标续取/换卷冲突、API 状态码
 ```
 
 ## 设计边界
 
-- **单实例**：现行版本保存在进程内存。多副本部署时每个 Pod 各自持有
-  快照，需要各自触发重读（或开启各自的轮询），本项目不做跨副本协调。
+- **单实例**：现行版本与批量续取会话都保存在进程内存。多副本部署时每个
+  Pod 各自持有快照和游标会话，续取请求需要回到建立会话的同一副本（前置
+  粘性会话），或由外部存储承载游标；本项目不做跨副本协调。
 - 版本新旧比较依赖 kubelet 时间戳目录名的字典序单调性；脱离 K8s 自行
   命名版本目录时需保持该约定。
 - 未被任何巡检组引用的目标只产生 `warnings`，不阻止生效。
+- 批量游标为不透明定宽串（36 位十六进制），服务端会话默认 TTL 1 小时，
+  过期后需从头取；会话只存组名单、下一组下标与首批快照的版本/哈希，
+  不缓存目标数据，续取始终读现行不可变快照。

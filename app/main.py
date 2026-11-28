@@ -17,8 +17,14 @@ import os
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
+from .batching import (
+    BatchOversizeError,
+    BatchSessionExpired,
+    SessionRegistry,
+    pack_batch,
+)
 from .store import ConfigStore, ReloadError
 
 logger = logging.getLogger("inspection-config")
@@ -40,6 +46,44 @@ class GroupOut(BaseModel):
     group: str
     version: str
     targets: list[TargetOut]
+
+
+class BatchRequest(BaseModel):
+    """批量取组请求。
+
+    首批：给有序 ``groups`` 与每批字节上限 ``max_bytes``；
+    续取：只给 ``cursor``（沿用首批名单）与新的 ``max_bytes``。
+    """
+
+    groups: list[str] | None = Field(default=None, description="首批：按顺序要取的巡检组名")
+    max_bytes: int = Field(description="本批成功响应正文的字节上限（UTF-8 JSON）", gt=0)
+    cursor: str | None = Field(default=None, description="续取游标，由上一批响应返回")
+
+    @model_validator(mode="after")
+    def _check_exclusive(self) -> "BatchRequest":
+        if self.cursor is not None:
+            if self.groups is not None:
+                raise ValueError("续取请求只允许携带 cursor，组名单沿用首批")
+        else:
+            if not self.groups:
+                raise ValueError("首批请求必须提供非空 groups")
+        return self
+
+
+class BatchGroupOut(BaseModel):
+    group: str
+    # 保留组内目标 ID 顺序；地址/超时在顶层 targets 按 ID 去重共享。
+    target_ids: list[str]
+
+
+class BatchOut(BaseModel):
+    version: str
+    groups: list[BatchGroupOut]
+    targets: dict[str, TargetOut]
+    payload_bytes: int
+    body_bytes: int
+    next_cursor: str | None
+    done: bool
 
 
 class ReloadOut(BaseModel):
@@ -77,6 +121,7 @@ def create_app(volume_root: str | None = None) -> FastAPI:
     )
     store = ConfigStore(volume_root or CONFIG_VOLUME_ROOT)
     app.state.store = store
+    app.state.batch_sessions = SessionRegistry()
     app.state.watcher_task = None
 
     async def _watch_loop() -> None:
@@ -165,6 +210,103 @@ def create_app(volume_root: str | None = None) -> FastAPI:
                 detail={"error": "group_not_found", "detail": f"巡检组不存在: {name}"},
             )
         return result
+
+    @app.post(
+        "/groups/batch",
+        response_model=BatchOut,
+        tags=["查询"],
+        responses={
+            404: {"model": ErrorOut},
+            409: {"model": ErrorOut},
+            410: {"model": ErrorOut},
+            413: {"model": ErrorOut},
+            422: {"model": ErrorOut},
+            503: {"model": ErrorOut},
+        },
+        summary="按序批量取多组任务，共享目标去重，支持游标续取",
+    )
+    def get_batch(req: BatchRequest) -> dict[str, Any]:
+        snapshot = _require_snapshot()
+        registry: SessionRegistry = app.state.batch_sessions
+
+        if req.cursor is not None:
+            # ---- 续取：沿用首批组名单，并核对首批快照身份 ----
+            try:
+                session = registry.get(req.cursor)
+            except BatchSessionExpired as exc:
+                raise HTTPException(
+                    status_code=410,
+                    detail={"error": "cursor_expired", "detail": str(exc)},
+                ) from exc
+
+            if (
+                session.version != snapshot.version
+                or session.content_hash != snapshot.content_hash
+            ):
+                # 现行配置的版号或内容与首批不同：游标指向的快照身份已变，
+                # 不能混用两版数据，提示从头取。
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "snapshot_changed",
+                        "detail": (
+                            f"现行配置（版本 {snapshot.version} / "
+                            f"{snapshot.content_hash[:12]}）与首批快照（版本 "
+                            f"{session.version} / {session.content_hash[:12]}）"
+                            "的版号或内容不一致，请丢弃游标并从头取"
+                        ),
+                    },
+                )
+            group_names = session.group_names
+            start_index = session.next_index
+        else:
+            # ---- 首批：校验组名单并建立会话 ----
+            assert req.groups is not None  # 由 pydantic 校验保证
+            missing = [name for name in req.groups if name not in snapshot.groups]
+            if missing:
+                raise HTTPException(
+                    status_code=404,
+                    detail={
+                        "error": "group_not_found",
+                        "detail": "巡检组不存在: " + ", ".join(missing),
+                    },
+                )
+            group_names = tuple(req.groups)
+            start_index = 0
+            session = registry.create(group_names, start_index, snapshot)
+
+        try:
+            result = pack_batch(snapshot, group_names, start_index, req.max_bytes)
+        except BatchOversizeError as exc:
+            # 起点未推进：调高 max_bytes 后用同一游标即可从原处续取。
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "error": "batch_oversize",
+                    "detail": str(exc),
+                    "group": exc.group,
+                    "required_bytes": exc.required_bytes,
+                    "limit_bytes": exc.limit_bytes,
+                    "retry_cursor": session.session_id,
+                },
+            ) from exc
+
+        if result.done:
+            registry.drop(session.session_id)
+            next_cursor = None
+        else:
+            registry.advance(session, result.next_index)
+            next_cursor = session.session_id
+
+        return {
+            "version": result.version,
+            "groups": result.groups,
+            "targets": result.targets,
+            "payload_bytes": result.payload_bytes,
+            "body_bytes": result.body_bytes,
+            "next_cursor": next_cursor,
+            "done": result.done,
+        }
 
     @app.post(
         "/admin/reload",
